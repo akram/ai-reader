@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Ebook Reader</title>
+    <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+    <!-- ================================================================= -->
+    <!-- Navigation Bar                                                     -->
+    <!-- ================================================================= -->
+    <nav id="navbar">
+        <div class="nav-left">
+            <button id="btn-library" class="nav-btn" title="Library">Library</button>
+            <span id="nav-book-title" class="nav-title"></span>
+        </div>
+        <div class="nav-center">
+            <select id="chapter-select" class="chapter-select" style="display:none;">
+                <option value="">Select chapter...</option>
+            </select>
+        </div>
+        <div class="nav-right">
+            <!-- Mobile tab buttons (visible below 900px) -->
+            <div id="mobile-tabs" class="mobile-tabs">
+                <button class="tab-btn active" data-tab="book">Book</button>
+                <button class="tab-btn" data-tab="ai">AI</button>
+                <button class="tab-btn" data-tab="chat">Chat</button>
+            </div>
+        </div>
+    </nav>
+
+    <!-- ================================================================= -->
+    <!-- Library View                                                       -->
+    <!-- ================================================================= -->
+    <div id="library-view" class="view">
+        <div class="library-header">
+            <h1>Your Library</h1>
+            <div class="library-header-actions">
+                <button id="btn-global-settings" class="nav-btn" title="Default summary prompt settings">Settings</button>
+                <label class="upload-btn">
+                    Upload Book
+                    <input type="file" id="file-input" accept=".epub,.pdf" style="display:none;">
+                </label>
+            </div>
+        </div>
+        <div id="upload-progress" class="upload-progress" style="display:none;">
+            <div class="progress-text">Uploading and processing...</div>
+            <div class="progress-bar"><div class="progress-fill"></div></div>
+        </div>
+        <div id="book-grid" class="book-grid">
+            <!-- Book cards rendered by JS -->
+        </div>
+        <div id="empty-library" class="empty-state">
+            <p>No books yet. Upload an EPUB or PDF to get started.</p>
+        </div>
+    </div>
+
+    <!-- ================================================================= -->
+    <!-- Reader View                                                        -->
+    <!-- ================================================================= -->
+    <div id="reader-view" class="view" style="display:none;">
+        <div class="reader-layout">
+            <!-- Left pane: book content -->
+            <div id="book-pane" class="pane book-pane">
+                <div id="book-content" class="book-content">
+                    <!-- Chunks rendered by JS -->
+                </div>
+            </div>
+
+            <!-- Right pane: AI summaries -->
+            <div id="summary-pane" class="pane summary-pane">
+                <div class="pane-header">
+                    <h2>Summaries</h2>
+                    <div class="pane-header-actions">
+                        <button id="btn-prompt-editor" class="generate-btn" title="View or edit the summary prompt">Prompt</button>
+                        <div class="dropdown" id="generate-dropdown">
+                            <button id="btn-generate-summaries" class="generate-btn">Generate</button>
+                            <button id="btn-generate-toggle" class="generate-btn dropdown-toggle" title="More options">&#9662;</button>
+                            <div class="dropdown-menu" id="generate-menu">
+                                <button class="dropdown-item" data-action="generate">Generate This Chapter</button>
+                                <button class="dropdown-item" data-action="regenerate">Regenerate This Chapter</button>
+                                <button class="dropdown-item" data-action="generate-all">Generate All Chapters</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                <div id="summary-content" class="summary-content">
+                    <!-- Summaries rendered by JS -->
+                </div>
+                <div id="summary-progress" class="summary-progress" style="display:none;">
+                    <span id="summary-progress-text">Generating...</span>
+                    <div class="progress-bar"><div id="summary-progress-fill" class="progress-fill"></div></div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Chat drawer -->
+        <div id="chat-drawer" class="chat-drawer">
+            <div id="chat-toggle" class="chat-toggle">
+                <span>Chat about this chapter</span>
+                <span id="chat-toggle-icon" class="chat-toggle-icon">&#9650;</span>
+            </div>
+            <div id="chat-body" class="chat-body" style="display:none;">
+                <div id="chat-messages" class="chat-messages">
+                    <!-- Messages rendered by JS -->
+                </div>
+                <div class="chat-input-row">
+                    <input type="text" id="chat-input" class="chat-input" placeholder="Ask a question about this chapter...">
+                    <button id="btn-send-chat" class="send-btn">Send</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- ================================================================= -->
+    <!-- Prompt Editor Modal                                               -->
+    <!-- ================================================================= -->
+    <div id="prompt-modal" class="modal-overlay" style="display:none;">
+        <div class="modal">
+            <div class="modal-header">
+                <h3 id="prompt-modal-title">Prompts</h3>
+                <button id="btn-prompt-close" class="modal-close">&times;</button>
+            </div>
+            <div class="modal-body">
+                <!-- Summary prompt section -->
+                <div class="prompt-section">
+                    <h4 class="prompt-section-title">Summary Prompt</h4>
+                    <label class="prompt-label">Global (applies to all books)</label>
+                    <textarea id="prompt-summary-global" class="prompt-textarea" rows="8"></textarea>
+                    <div id="prompt-summary-book-section">
+                        <label class="prompt-label">Book-specific additions (appended to global)</label>
+                        <textarea id="prompt-summary-book" class="prompt-textarea" rows="4" placeholder="Additional instructions for this book..."></textarea>
+                    </div>
+                </div>
+
+                <!-- Chat prompt section -->
+                <div class="prompt-section">
+                    <h4 class="prompt-section-title">Chat Prompt</h4>
+                    <label class="prompt-label">Global (applies to all books)</label>
+                    <textarea id="prompt-chat-global" class="prompt-textarea" rows="8"></textarea>
+                    <div id="prompt-chat-book-section">
+                        <label class="prompt-label">Book-specific additions (appended to global)</label>
+                        <textarea id="prompt-chat-book" class="prompt-textarea" rows="4" placeholder="Additional instructions for this book..."></textarea>
+                    </div>
+                </div>
+
+                <p class="prompt-note">The book table of contents and chapter text are always appended to the chat prompt automatically. Changing prompts does not affect existing summaries; use "Regenerate" to re-generate.</p>
+            </div>
+            <div class="modal-footer">
+                <div></div>
+                <div class="modal-footer-right">
+                    <button id="btn-prompt-cancel" class="generate-btn">Cancel</button>
+                    <button id="btn-prompt-save" class="generate-btn primary">Save</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- pdf.js for rendering PDF pages in the browser (served locally for mobile compatibility) -->
+    <script src="/static/pdf.min.js"></script>
+    <script>
+        if (typeof pdfjsLib !== 'undefined') {
+            pdfjsLib.GlobalWorkerOptions.workerSrc = '/static/pdf.worker.min.js';
+        }
+    </script>
+    <script src="/static/app.js" defer></script>
+</body>
+</html>
