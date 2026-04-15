@@ -25,7 +25,10 @@ No build step, no bundler, no frontend framework.
 
 - **Backend**: FastAPI, aiosqlite (async SQLite), uvicorn
 - **Book parsing**: ebooklib (EPUB), PyMuPDF/fitz (PDF), BeautifulSoup (HTML extraction)
-- **AI**: Anthropic Claude SDK with Vertex AI support, async streaming
+- **AI**: Multi-provider support via unified client wrapper
+  - Anthropic Claude (Vertex AI or direct API)
+  - OpenAI-compatible APIs (OpenAI, Azure OpenAI, etc.)
+  - Ollama (local models)
 - **Frontend**: Vanilla JavaScript, pdf.js for PDF rendering
 - **Container**: Podman (or Docker), Fedora base image with Python venv
 - **Auth**: HTTP Basic Auth with timing-safe comparison
@@ -81,7 +84,7 @@ Always use this pattern when adding columns. Tables use `CREATE TABLE IF NOT EXI
 
 1. Load `.env` via python-dotenv
 2. Create `data/books/` directories
-3. Initialize async Anthropic client (Vertex AI or direct API)
+3. Initialize unified AI client based on `AI_PROVIDER` environment variable
 4. FastAPI app created with async lifespan manager
 5. Lifespan opens SQLite connection, runs `init_db()`, yields, closes on shutdown
 6. Auth middleware registered if `AUTH_PASSWORD` is set
@@ -90,10 +93,31 @@ Always use this pattern when adding columns. Tables use `CREATE TABLE IF NOT EXI
 
 ### AI Client
 
-Configured via environment variables. Uses `AsyncAnthropicVertex` for Vertex AI
-or `AsyncAnthropic` for direct API keys. The client is created at module level
-and reused for all requests. All AI calls use `messages.stream()` for streaming
-responses.
+The `UnifiedAIClient` wrapper provides a consistent interface across three
+provider types:
+
+**Anthropic Vertex AI** (`AI_PROVIDER=anthropic-vertex`, default):
+- Requires: `ANTHROPIC_VERTEX_PROJECT_ID`, `CLOUD_ML_REGION`
+- Uses `AsyncAnthropicVertex` client
+- Model specified via `AI_MODEL` (default: `claude-opus-4-6`)
+
+**Anthropic Direct API** (`AI_PROVIDER=anthropic`):
+- Requires: `ANTHROPIC_API_KEY`
+- Uses `AsyncAnthropic` client
+- Model specified via `AI_MODEL` (default: `claude-opus-4-6`)
+
+**OpenAI-compatible APIs** (`AI_PROVIDER=openai`):
+- Includes: OpenAI, Azure OpenAI, Ollama, and other compatible endpoints
+- Requires: `OPENAI_BASE_URL`, `OPENAI_MODEL`
+- Optional: `OPENAI_API_KEY` (not needed for Ollama)
+- Default base URL: `http://localhost:11434/v1` (Ollama)
+- Default model: `llama3.2`
+
+All providers support async streaming via `stream_completion()`. Multimodal
+content (images extracted from PDFs) is automatically converted to the
+appropriate format for each provider. For OpenAI-compatible APIs, image support
+depends on whether the model has vision capabilities (e.g., `llava` for Ollama,
+`gpt-4o` for OpenAI).
 
 ### Book Parsing
 
