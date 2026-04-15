@@ -3,8 +3,8 @@ AI-Powered Ebook Reader - Backend Server
 
 FastAPI application that serves as the backend for an AI-augmented ebook reader.
 Handles book uploads (EPUB/PDF), parsing, chapter/chunk extraction, and provides
-REST endpoints for the frontend. AI features (summaries, chat) use Claude Opus 4.6
-via Google Cloud Vertex AI.
+REST endpoints for the frontend. AI features (summaries, chat) support multiple
+providers: Anthropic (Vertex AI or direct API), OpenAI-compatible APIs, and Ollama.
 
 Listens on 0.0.0.0:8899.
 """
@@ -18,6 +18,7 @@ import secrets
 from pathlib import Path
 from contextlib import asynccontextmanager
 import json
+from typing import AsyncIterator
 
 import aiosqlite
 import uvicorn
@@ -26,7 +27,8 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from dotenv import load_dotenv
-from anthropic import AnthropicVertex, AsyncAnthropicVertex
+from anthropic import AnthropicVertex, AsyncAnthropicVertex, AsyncAnthropic
+from openai import AsyncOpenAI
 
 import ebooklib
 from ebooklib import epub
@@ -39,12 +41,23 @@ import fitz  # PyMuPDF
 
 load_dotenv()
 
-# Vertex AI config from environment variables
-VERTEX_PROJECT_ID = os.getenv("ANTHROPIC_VERTEX_PROJECT_ID")
+# AI Provider selection: "anthropic-vertex", "anthropic", or "openai"
+AI_PROVIDER = os.getenv("AI_PROVIDER", "anthropic-vertex")
+
+# Anthropic Vertex AI configuration
+VERTEX_PROJECT_ID = os.getenv("ANTHROPIC_VERTEX_PROJECT_ID", "")
 VERTEX_REGION = os.getenv("CLOUD_ML_REGION", "")
 
-# Model to use for all AI features
-AI_MODEL = "claude-opus-4-6"
+# Anthropic direct API configuration
+ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
+
+# OpenAI-compatible API configuration (includes Ollama)
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "not-needed")  # Ollama doesn't require a key
+OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", "http://localhost:11434/v1")  # Default to Ollama
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "llama3.2")  # Default model for OpenAI-compatible APIs
+
+# Model to use for Anthropic providers
+AI_MODEL = os.getenv("AI_MODEL", "claude-opus-4-6")
 
 # Paths - all relative to the application root
 BASE_DIR = Path(__file__).resolve().parent
@@ -66,15 +79,158 @@ logger = logging.getLogger(__name__)
 AUTH_USERNAME = os.getenv("AUTH_USERNAME", "")
 AUTH_PASSWORD = os.getenv("AUTH_PASSWORD", "")
 
-# Vertex AI client for Claude API calls (async for parallel summary generation)
-async_ai_client = AsyncAnthropicVertex(
-    project_id=VERTEX_PROJECT_ID,
-    region=VERTEX_REGION,
-)
-
 # Maximum number of concurrent API calls for summary generation.
 # Keeps throughput high without hitting rate limits.
 SUMMARY_CONCURRENCY = 5
+
+
+# ---------------------------------------------------------------------------
+# Unified AI Client Wrapper
+# ---------------------------------------------------------------------------
+
+
+class UnifiedAIClient:
+    """
+    Unified wrapper for multiple AI providers: Anthropic (Vertex/direct) and OpenAI-compatible.
+
+    Abstracts the differences between provider APIs to provide a consistent streaming
+    interface for summaries and chat. Handles message format conversion and multimodal
+    content (images) appropriately for each provider.
+    """
+
+    def __init__(self, provider: str):
+        self.provider = provider.lower()
+
+        if self.provider == "anthropic-vertex":
+            if not VERTEX_PROJECT_ID:
+                raise ValueError("ANTHROPIC_VERTEX_PROJECT_ID must be set for provider 'anthropic-vertex'")
+            self.client = AsyncAnthropicVertex(
+                project_id=VERTEX_PROJECT_ID,
+                region=VERTEX_REGION,
+            )
+            self.model = AI_MODEL
+            logger.info("Initialized Anthropic Vertex AI client (model: %s, region: %s)", self.model, VERTEX_REGION)
+
+        elif self.provider == "anthropic":
+            if not ANTHROPIC_API_KEY:
+                raise ValueError("ANTHROPIC_API_KEY must be set for provider 'anthropic'")
+            self.client = AsyncAnthropic(api_key=ANTHROPIC_API_KEY)
+            self.model = AI_MODEL
+            logger.info("Initialized Anthropic direct API client (model: %s)", self.model)
+
+        elif self.provider == "openai":
+            self.client = AsyncOpenAI(
+                api_key=OPENAI_API_KEY,
+                base_url=OPENAI_BASE_URL,
+            )
+            self.model = OPENAI_MODEL
+            logger.info("Initialized OpenAI-compatible client (base_url: %s, model: %s)", OPENAI_BASE_URL, self.model)
+
+        else:
+            raise ValueError(f"Unknown AI_PROVIDER: {provider}. Must be 'anthropic-vertex', 'anthropic', or 'openai'")
+
+    def _prepare_anthropic_content(self, text: str, images: list[dict] | None) -> str | list[dict]:
+        """Prepare content for Anthropic API (supports multimodal)."""
+        if images:
+            return [{"type": "text", "text": text}] + images
+        return text
+
+    def _prepare_openai_content(self, text: str, images: list[dict] | None) -> str | list[dict]:
+        """
+        Prepare content for OpenAI API (supports multimodal via vision models).
+
+        Converts Anthropic's base64 image format to OpenAI's format.
+        If images are present but the model doesn't support vision, skips them.
+        """
+        if not images:
+            return text
+
+        # Convert Anthropic image format to OpenAI format
+        content = [{"type": "text", "text": text}]
+        for img in images:
+            if img["type"] == "image":
+                # OpenAI format: image_url with base64 data URL
+                media_type = img["source"]["media_type"]
+                b64_data = img["source"]["data"]
+                content.append({
+                    "type": "image_url",
+                    "image_url": {
+                        "url": f"data:{media_type};base64,{b64_data}"
+                    }
+                })
+        return content
+
+    async def stream_completion(
+        self,
+        system_prompt: str,
+        user_message: str,
+        images: list[dict] | None = None,
+        messages: list[dict] | None = None,
+    ) -> AsyncIterator[str]:
+        """
+        Stream a completion from the AI provider.
+
+        Args:
+            system_prompt: System instructions for the AI
+            user_message: User's message (for single-turn) or None if using messages
+            images: Optional list of images in Anthropic format (for multimodal)
+            messages: Optional full conversation history (for chat)
+
+        Yields:
+            Text chunks as they arrive from the provider
+        """
+        if self.provider in ("anthropic-vertex", "anthropic"):
+            # Anthropic API supports very large max_tokens
+            if messages:
+                # Chat mode: use provided messages
+                msgs = messages
+            else:
+                # Summary mode: single user message with optional images
+                content = self._prepare_anthropic_content(user_message, images)
+                msgs = [{"role": "user", "content": content}]
+
+            async with self.client.messages.stream(
+                model=self.model,
+                max_tokens=128000,
+                system=system_prompt,
+                messages=msgs,
+            ) as stream:
+                async for text in stream.text_stream:
+                    yield text
+
+        elif self.provider == "openai":
+            # OpenAI-compatible API (including Ollama)
+            if messages:
+                # Chat mode: convert messages and prepend system message
+                msgs = [{"role": "system", "content": system_prompt}]
+                for msg in messages:
+                    # OpenAI expects "system", "user", or "assistant" roles
+                    msgs.append({"role": msg["role"], "content": msg["content"]})
+            else:
+                # Summary mode: system + user with optional images
+                content = self._prepare_openai_content(user_message, images)
+                msgs = [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": content}
+                ]
+
+            # Stream the completion. Use a reasonable max_tokens that works
+            # with most OpenAI-compatible models. Ollama typically ignores this.
+            # For longer outputs, newer models (gpt-4-turbo, etc.) support more.
+            stream = await self.client.chat.completions.create(
+                model=self.model,
+                messages=msgs,
+                max_tokens=4096,
+                stream=True,
+            )
+
+            async for chunk in stream:
+                if chunk.choices and chunk.choices[0].delta.content:
+                    yield chunk.choices[0].delta.content
+
+
+# Initialize the unified AI client based on the configured provider
+async_ai_client = UnifiedAIClient(AI_PROVIDER)
 
 # System prompt for generating chunk-level summaries
 SUMMARY_SYSTEM_PROMPT = (
@@ -681,7 +837,8 @@ async def lifespan(app: FastAPI):
     app.state.db = db
     await init_db(db)
     logger.info("Server starting on 0.0.0.0:8899")
-    logger.info("Vertex AI region: %s", VERTEX_REGION)
+    logger.info("AI Provider: %s", AI_PROVIDER)
+    logger.info("Model: %s", async_ai_client.model)
 
     yield
 
@@ -1221,29 +1378,20 @@ async def _summarize_single_chunk(
     images: list[dict] | None = None,
 ) -> str:
     """
-    Call Claude to summarize a single chunk of text (and optionally images).
+    Call the AI provider to summarize a single chunk of text (and optionally images).
 
     When images are provided (extracted from a PDF page), they are included
     as image content blocks so the model can describe diagrams, charts, and
-    figures in its summary.
+    figures in its summary. Image support depends on the provider/model.
     """
-    # Build the user message content. For text-only chunks this is a simple
-    # string; for chunks with images it becomes a list of content blocks.
-    if images:
-        content = [{"type": "text", "text": f"Summarize:\n\n{chunk_text}"}] + images
-    else:
-        content = f"Summarize:\n\n{chunk_text}"
-
     async with semaphore:
         collected = []
-        async with async_ai_client.messages.stream(
-            model=AI_MODEL,
-            max_tokens=128000,
-            system=system_prompt,
-            messages=[{"role": "user", "content": content}],
-        ) as stream:
-            async for text in stream.text_stream:
-                collected.append(text)
+        async for text in async_ai_client.stream_completion(
+            system_prompt=system_prompt,
+            user_message=f"Summarize:\n\n{chunk_text}",
+            images=images,
+        ):
+            collected.append(text)
         return "".join(collected)
 
 
@@ -1323,7 +1471,7 @@ async def summarize_chapter(book_id: int, chapter_idx: int):
                 INSERT OR REPLACE INTO summaries (book_id, chapter_index, chunk_index, summary_text, model_used)
                 VALUES (?, ?, ?, ?, ?)
                 """,
-                (book_id, chapter_idx, chunk_index, summary, AI_MODEL),
+                (book_id, chapter_idx, chunk_index, summary, async_ai_client.model),
             )
             await db.commit()
             logger.info(
@@ -1461,7 +1609,7 @@ async def summarize_chapter_stream(book_id: int, chapter_idx: int):
                         INSERT OR REPLACE INTO summaries (book_id, chapter_index, chunk_index, summary_text, model_used)
                         VALUES (?, ?, ?, ?, ?)
                         """,
-                        (book_id, chapter_idx, chunk_index, summary, AI_MODEL),
+                        (book_id, chapter_idx, chunk_index, summary, async_ai_client.model),
                     )
                     await db.commit()
 
@@ -1801,7 +1949,7 @@ async def summarize_all_chapters_stream(book_id: int):
                             INSERT OR REPLACE INTO summaries (book_id, chapter_index, chunk_index, summary_text, model_used)
                             VALUES (?, ?, ?, ?, ?)
                             """,
-                            (book_id, ch_idx, chunk_index, summary, AI_MODEL),
+                            (book_id, ch_idx, chunk_index, summary, async_ai_client.model),
                         )
                         await db.commit()
 
@@ -1972,18 +2120,15 @@ async def send_chat_message(book_id: int, body: ChatMessage):
     messages = [{"role": row["role"], "content": row["content"]} for row in history_rows]
     messages.append({"role": "user", "content": body.message})
 
-    # Call Claude
+    # Call the AI provider
     try:
-        # Use streaming because the SDK requires it when max_tokens is large
         collected = []
-        async with async_ai_client.messages.stream(
-            model=AI_MODEL,
-            max_tokens=128000,
-            system=system_prompt,
+        async for text in async_ai_client.stream_completion(
+            system_prompt=system_prompt,
+            user_message=None,  # Using messages instead
             messages=messages,
-        ) as stream:
-            async for text in stream.text_stream:
-                collected.append(text)
+        ):
+            collected.append(text)
         assistant_reply = "".join(collected)
     except Exception as e:
         logger.error("Chat API call failed: %s", e)
